@@ -12,6 +12,12 @@ KCore is a Rust library for applications that use language, speech and image mod
 
 The application decides which tools to run. It also owns the workspace, the credential store and any external agent processes. The engine settings include Claude Code and Codex backend names for compatibility. The client does not launch these programs.
 
+## Read usage
+
+A chat response covers one request. Input includes cached tokens. When the server reports cache reads, subtract them once to get the number of new input tokens. Missing cache information stays unknown. The client uses the last reported counts for a stream.
+
+`first_token_ms` measures the wait for streamed output. A buffered response only has a total time. Prompt and generation rates use server measurements when available, including oMLX and llama.cpp timings. A section marked `estimated` gives an approximate token count.
+
 ## Use KCore
 
 Install Rust 1.89 or later and the native build tools needed by aws-lc-rs. To select a revision, run this command in the Rust application that will use KCore. Replace `<commit>` with a full Git commit ID.

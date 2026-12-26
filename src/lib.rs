@@ -9,7 +9,7 @@ mod types;
 
 pub use config::*;
 pub use models::ModelInfo;
-pub use types::{short_id, valid_ident, SectionSpeed, ToolCall, Usage};
+pub use types::{short_id, valid_ident, SectionSpeed, ToolCall, Usage, UsageScope};
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ pub struct ChatResponse {
     pub usage: Option<Usage>,
     pub finish_reason: Option<String>,
     pub termination: Termination,
-    /// Milliseconds until the first output (prompt processing time).
+    /// Milliseconds until the first streamed output, including network latency.
     pub first_token_ms: Option<u64>,
 }
 
@@ -405,6 +405,7 @@ impl StreamState {
         }
         let elapsed = started.elapsed().as_millis() as u64;
         let u = out.usage.get_or_insert_with(Usage::default);
+        u.scope = Some(UsageScope::Request);
         u.elapsed_ms = elapsed;
         u.first_token_ms = self.first_token_ms;
         u.sections = sections(&self.spans, u.completion_tokens);
@@ -655,7 +656,7 @@ impl Client {
             if let Some(err) = v.get("error") {
                 return Err(LlmError::Rejected(status, err.to_string()));
             }
-            st.first_token_ms = Some(started.elapsed().as_millis() as u64);
+            // A buffered response has no observable first-token timestamp.
             on_event(StreamEvent::Generating);
             let msg = &v["choices"][0]["message"];
             if let Some(r) = msg["reasoning_content"]
@@ -687,7 +688,7 @@ impl Client {
                 .as_str()
                 .map(str::to_string);
             st.done = true;
-            st.usage = parse_usage(&v["usage"]);
+            st.record_usage(&v);
         } else {
             let mut stream = resp.bytes_stream();
             // Raw bytes until a full line is in: a multi-byte character may
@@ -756,9 +757,7 @@ impl Client {
                         st.broken = Some(format!("the server reported an error mid-stream: {err}"));
                         break 'outer;
                     }
-                    if let Some(u) = parse_usage(&v["usage"]) {
-                        st.usage = Some(u);
-                    }
+                    st.record_usage(&v);
                     let choice = &v["choices"][0];
                     let delta = &choice["delta"];
                     // A role, an empty delta or an empty tool list is a prefill
@@ -885,17 +884,83 @@ impl Client {
     }
 }
 
-fn parse_usage(v: &Value) -> Option<Usage> {
-    let p = v.get("prompt_tokens")?.as_u64()? as u32;
-    let c = v
-        .get("completion_tokens")
-        .and_then(|c| c.as_u64())
-        .unwrap_or(0) as u32;
-    Some(Usage {
-        prompt_tokens: p,
-        completion_tokens: c,
-        ..Default::default()
-    })
+fn count(v: &Value) -> Option<u32> {
+    u32::try_from(v.as_u64()?).ok()
+}
+
+fn rate(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite() && *n > 0.0)
+}
+
+// Only combine a count and duration reported for the same phase. A
+// first-token timestamp includes queueing and transport and cannot be used.
+fn measured(tokens: u32, seconds: f64) -> Option<f64> {
+    let speed = f64::from(tokens) / seconds;
+    (tokens > 0 && seconds >= 0.25 && speed.is_finite()).then_some(speed)
+}
+
+impl StreamState {
+    // Some servers repeat a running usage snapshot, others send it only
+    // with the last chunk. Never add the snapshots to one another.
+    fn record_usage(&mut self, frame: &Value) {
+        let u = &frame["usage"];
+        let t = &frame["timings"];
+        if !u.is_object() && !t.is_object() {
+            return;
+        }
+        let out = self.usage.get_or_insert_with(Usage::default);
+        if let Some(n) = u.get("prompt_tokens").or_else(|| u.get("input_tokens")) {
+            out.prompt_tokens = count(n).unwrap_or_default();
+            out.cached_input_tokens = None;
+            out.prompt_tokens_per_second = None;
+        }
+        if let Some(n) = u.get("completion_tokens").or_else(|| u.get("output_tokens")) {
+            out.completion_tokens = count(n).unwrap_or_default();
+            out.generation_tokens_per_second = None;
+        }
+        // OpenAI-compatible counts already include the cached prefix.
+        let cached = u.pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+            .or_else(|| u.get("cached_input_tokens"))
+            .or_else(|| u.get("cached_tokens"))
+            .filter(|v| !v.is_null());
+        if let Some(n) = cached {
+            out.cached_input_tokens = count(n).filter(|c| *c <= out.prompt_tokens);
+        }
+        // oMLX reports durations in seconds. Recompute from work done if
+        // possible since some versions include cache hits in their rate.
+        let fresh = out.cached_input_tokens.map(|n| out.prompt_tokens - n);
+        if u.is_object() && (cached.is_some() || !u["prompt_eval_duration"].is_null()
+            || !u["prompt_tokens_per_second"].is_null())
+        {
+            out.prompt_tokens_per_second = match (fresh, rate(&u["prompt_eval_duration"])) {
+                (Some(0), _) => None,
+                (Some(n), Some(secs)) => measured(n, secs),
+                (None, _) if cached.is_some() => None,
+                _ if out.prompt_tokens > 0 => rate(&u["prompt_tokens_per_second"]),
+                _ => None,
+            };
+        }
+        if out.completion_tokens > 0 && (!u["generation_tokens_per_second"].is_null()
+            || !u["generation_duration"].is_null())
+        {
+            out.generation_tokens_per_second = rate(&u["generation_tokens_per_second"])
+                .or_else(|| measured(out.completion_tokens, rate(&u["generation_duration"])?));
+        }
+        // llama.cpp reports evaluated tokens separately, in milliseconds.
+        if let (Some(n), Some(ms)) = (count(&t["prompt_n"]), rate(&t["prompt_ms"])) {
+            if fresh.is_none_or(|actual| actual == n)
+                && (out.prompt_tokens == 0 || n <= out.prompt_tokens)
+            {
+                out.prompt_tokens_per_second = measured(n, ms / 1000.0);
+            }
+        }
+        if let (Some(n), Some(ms)) = (count(&t["predicted_n"]), rate(&t["predicted_ms"])) {
+            if out.completion_tokens == 0 || n == out.completion_tokens {
+                out.generation_tokens_per_second = measured(n, ms / 1000.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
