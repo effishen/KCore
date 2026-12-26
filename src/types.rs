@@ -10,16 +10,40 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// The unit covered by a provider's reported counts. A turn can contain
+/// several requests. A session report must never be summed across turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageScope {
+    Request,
+    Turn,
+    Session,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Usage {
+    /// Absent on older records whose scope cannot be established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<UsageScope>,
+    /// Total input including any cache reads and writes.
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Subsets of the input. Missing cache data is different from zero hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u32>,
+    /// Rates from the server's own measurements, never from client latency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_tokens_per_second: Option<f64>,
     #[serde(default)]
     pub elapsed_ms: u64,
-    /// Until the first output: prompt processing (prefill) plus the trip.
+    /// Time to first streamed output, including queueing and network delays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_ms: Option<u64>,
-    /// How long each part of the reply took to stream, for tokens/s.
+    /// Observed delivery spans for the parts of a streamed reply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<SectionSpeed>,
 }
